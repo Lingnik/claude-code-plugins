@@ -37,34 +37,59 @@ EXTRA_SHAPES = [
     ("aws-access-key", re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"), ("akia", "asia")),
     ("slack-token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"), ("xox",)),
     ("aws-session-token", re.compile(
-        r"(?i)aws_?session_?token[\"']?\s{0,3}[=:]\s{0,3}[\"']?([A-Za-z0-9+/=_-]{100,})"),
-     ("session_token", "sessiontoken")),
+        r"(?i)(?:session[_-]?token|x-amz-security-token)" + r"""[ \t]{0,8}["']?\s{0,3}[=:\s]\s{0,8}["']?"""
+        r"([A-Za-z0-9+/=%_-]{100,})"),
+     ("session_token", "sessiontoken", "session-token", "security-token")),
+    # A hex value of 32 characters or more assigned to a name that ends in
+    # key, secret, token or password. Hex has too little variety for the
+    # gitleaks generic rule's entropy floor.
+    ("hex-key-assignment", re.compile(
+        r"(?i)(?:keys?|secret|token|password)" + r"""[ \t]{0,8}["']?\s{0,3}(?:=>|[=:])\s{0,8}["']?"""
+        r"([0-9a-f]{32,})(?![0-9A-Za-z])"),
+     ("key", "secret", "token", "password")),
 ]
 
-# A value that ends at whitespace, a quote, a backtick, ";", "," or a backslash.
-_VALUE = r"""([^\s"'\x60;,\\]{8,150})(?=[\s"'\x60;,\\]|$)"""
+# Between a name and its value: an optional quote, "=" or ":", an optional
+# quote. The spaces allow for the matching view, which writes an escaped
+# quote as spaces and a quote.
+_ASSIGN = r"""[ \t]{0,8}["']?\s{0,3}(?:=>|[=:])\s{0,8}"""
+
+# A value: all of a quoted string, or an unquoted run that ends at
+# whitespace, a quote, a backtick, ";" or a backslash.
+_VALUE = (r"""(?:"([^"\n]{8,})"|'([^'\n]{8,})'"""
+          r"""|([^\s"'\x60;\\]{8,})(?=[\s"'\x60;\\]|$))""")
+
+
+def not_a_password(m):
+    """True when a password-assignment match is a path, a variable, code or a test result."""
+    value = next(g for g in m.groups() if g)
+    return (value.startswith(("/", "~", "./", "$", "<", "{", "%("))
+            or "(" in value
+            or m.group(0).startswith("PASS:"))
+
 
 # Shapes with no fixed format. Each is (rule id, regex source, keywords,
-# entropy floor). The "generic" id also makes the match need a digit and pass
-# the gitleaks global allowlist, so words and placeholders stay readable.
+# entropy floor, skip function). The "generic" id also makes the match need a
+# digit and pass the gitleaks global allowlist, so words and placeholders
+# stay readable.
 GENERIC_SHAPES = [
-    # NAME_PW=..., pwd: ..., PASS = "..."
+    # NAME_PW=..., pwd: ..., PASS = "...", but not a path such as /etc/passwd:
     ("generic-password-assignment",
-     r"""(?i)(?:\b|_)(?:pw|pwd|pass|passwd)["']?\s{0,3}[=:]\s{0,3}["']?""" + _VALUE,
-     ("pw", "pass"), 3.0),
+     r"""(?i)(?<![/\w])(?:\w{0,40}_)?(?:pw|pwd|pass|passwd)""" + _ASSIGN + _VALUE,
+     ("pw", "pass"), 2.5, not_a_password),
     # redis-cli -a <password>, redis-cli --pass <password>
     ("generic-redis-cli-password",
-     r"""\bredis-cli\b[^\n|;&]{0,200}?\s(?:-a|--pass)[\s=]{1,3}["']?""" + _VALUE,
-     ("redis-cli",), 3.0),
-    # The Redis command AUTH [user] <password>, alone on a line.
+     r"""\bredis-cli\b[^\n|;&]{0,200}?\s(?:-a|--pass)[\s=]{1,3}""" + _VALUE,
+     ("redis-cli",), 2.5, not_a_password),
+    # The Redis command AUTH [user] <password>
     ("generic-redis-auth",
-     r"""(?m)^[ \t]*AUTH[ \t]+(?:[\w-]{1,64}[ \t]+)?["']?""" + _VALUE,
-     ("auth ", "auth\t"), 3.0),
+     r"""(?:(?<![\w-])|(?<=\\n))AUTH[ \t]+(?:["']?[\w-]{1,64}["']?[ \t]+)?""" + _VALUE,
+     ("auth ", "auth\t"), 2.5, not_a_password),
     # Authorization: Bearer <token>, also Basic and Token.
     ("generic-authorization-header",
-     r"""(?i)\bauthorization["']?\s{0,3}[:=]\s{0,3}["']?(?:bearer|basic|token)[ \t]+"""
+     r"""(?i)\bauthorization""" + _ASSIGN + r"""["']?[ \t]{0,8}(?:bearer|basic|token)[ \t]+"""
      r"""([A-Za-z0-9._~+/=-]{16,})""",
-     ("authorization",), 3.0),
+     ("authorization",), 2.5, None),
 ]
 
 
@@ -153,7 +178,7 @@ class Rule:
 
 RULES = ([Rule(*r) for r in _GL.RULES]
          + [Rule(rid, src, kw, extra=True) for rid, src, kw in EXTRA_SHAPES]
-         + [Rule(rid, src, kw, entropy, 1) for rid, src, kw, entropy in GENERIC_SHAPES]
+         + [Rule(rid, src, kw, entropy, skip=skip) for rid, src, kw, entropy, skip in GENERIC_SHAPES]
          + [Rule("connection-string-password", CONNECTION_STRING, ("://", ":\\/\\/"), group=2, extra=True,
                  skip=placeholder_password)])
 _GLOBAL_STOPWORDS = _GL.GLOBAL_ALLOWLIST["stopwords"]
@@ -244,7 +269,8 @@ def matching_view(text):
     A process environment dump separates its entries with NUL, and a JSON
     string nested in another one writes its quotes as \\". The rules expect a
     line end or a quote after a value, so NUL (raw, or escaped as \\u0000)
-    becomes a line end and an escaped quote becomes a plain one. Offsets in
+    becomes a line end, written raw or escaped as it was, and an escaped quote
+    becomes spaces and a plain quote. Offsets in
     the view are offsets in text.
     """
     if "\0" in text:

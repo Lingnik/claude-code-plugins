@@ -338,7 +338,7 @@ def test_ordinary_text_passes(shapes, plain):
 
 def test_redaction_keeps_the_text_around_a_nul_separated_value(shapes):
     text, _ = shapes.redact_text(f"USER=root\0APP_ENCRYPTION_KEY={FAKE_HEX}\0STACK=x\0")
-    assert text == "USER=root\0APP_ENCRYPTION_KEY=[redacted: generic-api-key]\0STACK=x\0"
+    assert text == "USER=root\0APP_ENCRYPTION_KEY=[redacted: hex-key-assignment]\0STACK=x\0"
 
 
 @pytest.mark.parametrize("text", [
@@ -354,3 +354,66 @@ def test_added_rules_are_linear_on_long_input(shapes, text):
     start = time.time()
     shapes.redact_text(text)
     assert time.time() - start < 5
+
+
+FAKE_PW8 = "Zq7vK2" + "mR"
+FAKE_PUNCT = "Tr0ub4dor;3x," + "mpleZq9!"
+
+
+@pytest.mark.parametrize("text, secret", [
+    (json.dumps({"a": json.dumps({"PW": FAKE_PW})}), FAKE_PW),
+    (json.dumps({"a": json.dumps({"db_pass": FAKE_PW})}), FAKE_PW),
+    (json.dumps({"a": json.dumps({"Authorization": "Bearer " + FAKE_BEARER})}), FAKE_BEARER),
+    (json.dumps({"a": json.dumps({"b": json.dumps({"PW": FAKE_PW})})}), FAKE_PW),
+    (f"DB_PW={FAKE_PW8}\n", FAKE_PW8),
+    (f"redis-cli -a {FAKE_PW8} ping\n", FAKE_PW8),
+    (f"DB_PW={FAKE_PW * 12}\n", FAKE_PW * 12),
+    (f"PW='{FAKE_PUNCT}'\n", FAKE_PUNCT),
+    (f'{{"db_pass": "{FAKE_PUNCT}"}}', FAKE_PUNCT),
+    (f"DB_PASS={FAKE_PW},{FAKE_PW8}\n", FAKE_PW8),
+    (f"pw => '{FAKE_PW}'\n", FAKE_PW),
+    (f"127.0.0.1:6379> AUTH {FAKE_PW}\n", FAKE_PW),
+    (f'AUTH "default" "{FAKE_PW}"\n', FAKE_PW),
+    (json.dumps({"out": f"OK\nAUTH default {FAKE_PW}\n"}), FAKE_PW),
+    (f"redis-cli -h redis.example.internal AUTH default {FAKE_PW}\n", FAKE_PW),
+    (f"aws s3 ls --session-token {FAKE_SESSION}\n", FAKE_SESSION),
+    (f"https://b.s3.amazonaws.com/k?X-Amz-Security-Token={FAKE_SESSION}&X-Amz-Expires=60", FAKE_SESSION),
+])
+def test_variants_of_agent_run_shapes_are_redacted(shapes, text, secret):
+    out, rules = shapes.redact_text(text)
+    assert rules and secret not in out
+    for n in range(0, len(secret) - 7, 4):
+        assert secret[n:n + 8] not in out
+
+
+@pytest.mark.parametrize("plain", [
+    "--- PASS: TestRedisCluster2 (0.01s)",
+    "PASS: tests/test_parser2.sh",
+    "PWD=/srv/app/releases/20261216",
+    "OLDPWD=/home/deploy/app2",
+    "/etc/passwd:deploy:x:1001:1001:Deploy User:/home/deploy:/bin/bash",
+    'cfg = {"pass": get_secret(user_id2)}',
+    "UPDATE users SET pass = md5(concat(salt, input2))",
+    "pw = hashlib.sha256(data).hexdigest()",
+    "PW=$DB_PASSWORD_2",
+    "pass: {{ vault_password_2 }}",
+])
+def test_ordinary_assignments_pass(shapes, plain):
+    text, rules = shapes.redact_text(plain)
+    assert text == plain and not rules
+
+
+@pytest.mark.parametrize("text", [
+    "LOG_ENCRYPTION_KEYS={}\n",
+    'encryption_key: "{}"\n',
+    "USER=root\0APP_SECRET={}\0",
+])
+def test_low_variety_hex_keys_are_redacted(shapes, text):
+    low = "00112233" * 4
+    out, rules = shapes.redact_text(text.format(low))
+    assert low not in out and rules == ["hex-key-assignment"]
+
+
+def test_hex_that_is_not_assigned_to_a_key_passes(shapes):
+    plain = "commit 0011223300112233001122330011223300112233\nsha256: " + "00112233" * 8
+    assert shapes.redact_text(plain) == (plain, [])
