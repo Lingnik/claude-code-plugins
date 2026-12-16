@@ -38,7 +38,7 @@ EXTRA_SHAPES = [
     ("slack-token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"), ("xox",)),
     ("aws-session-token", re.compile(
         r"(?i)(?:session[_-]?token|x-amz-security-token)" + r"""[ \t]{0,8}["']?\s{0,3}[=:\s]\s{0,8}["']?"""
-        r"([A-Za-z0-9+/=%_-]{100,})"),
+        r"([A-Za-z0-9+/=%_\\-]{100,})"),
      ("session_token", "sessiontoken", "session-token", "security-token")),
     # A hex value of 32 characters or more assigned to a name that ends in
     # key, secret, token or password. Hex has too little variety for the
@@ -54,17 +54,23 @@ EXTRA_SHAPES = [
 # quote as spaces and a quote.
 _ASSIGN = r"""[ \t]{0,8}["']?\s{0,3}(?:=>|[=:])\s{0,8}"""
 
-# A value: all of a quoted string, or an unquoted run that ends at
-# whitespace, a quote, a backtick, ";" or a backslash.
-_VALUE = (r"""(?:"([^"\n]{8,})"|'([^'\n]{8,})'"""
-          r"""|([^\s"'\x60;\\]{8,})(?=[\s"'\x60;\\]|$))""")
+# A value: the inside of a quoted string, or an unquoted run that ends at
+# whitespace, a quote or an escape such as \n. Spaces next to the quotes stay
+# outside the value: in the matching view they stand for the backslashes of
+# escaped quotes.
+_VALUE = (r"""(?:"[ \t]*([^"\n]{7,}[^"\s])[ \t]*"|'[ \t]*([^'\n]{7,}[^'\s])[ \t]*'"""
+          r"""|((?:[^\s"'\\]|\\(?![nrtu"'\\])){8,}))""")
+
+_CALL = re.compile(r"[\w.\[\]]+\(")
 
 
 def not_a_password(m):
     """True when a password-assignment match is a path, a variable, code or a test result."""
     value = next(g for g in m.groups() if g)
-    return (value.startswith(("/", "~", "./", "$", "<", "{", "%("))
-            or "(" in value
+    return (len(value.rstrip(";,")) < 8
+            or value.startswith(("/", "~/", "./", "$", "{{"))
+            or TEMPLATE_PASSWORD.fullmatch(value) is not None
+            or _CALL.match(value) is not None
             or m.group(0).startswith("PASS:"))
 
 

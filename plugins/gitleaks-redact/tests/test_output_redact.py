@@ -397,6 +397,7 @@ def test_variants_of_agent_run_shapes_are_redacted(shapes, text, secret):
     "pw = hashlib.sha256(data).hexdigest()",
     "PW=$DB_PASSWORD_2",
     "pass: {{ vault_password_2 }}",
+    "  --pass: #1b7a43;",
 ])
 def test_ordinary_assignments_pass(shapes, plain):
     text, rules = shapes.redact_text(plain)
@@ -417,3 +418,26 @@ def test_low_variety_hex_keys_are_redacted(shapes, text):
 def test_hex_that_is_not_assigned_to_a_key_passes(shapes):
     plain = "commit 0011223300112233001122330011223300112233\nsha256: " + "00112233" * 8
     assert shapes.redact_text(plain) == (plain, [])
+
+
+@pytest.mark.parametrize("text, secret", [
+    (f"DB_PASS={FAKE_PW8};{FAKE_PW}\n", FAKE_PW8 + ";" + FAKE_PW),
+    (f"DB_PASS={FAKE_PW8}`{FAKE_PW}\n", FAKE_PW),
+    (f"DB_PASS={FAKE_PW8}\\{FAKE_PW}\n", FAKE_PW),
+    (f"DB_PASS=~{FAKE_PW}\n", FAKE_PW),
+    (f"DB_PASS=<{FAKE_PW}\n", FAKE_PW),
+    ('"SessionToken": "' + FAKE_SESSION + "\\/" + FAKE_SESSION + '"', FAKE_SESSION),
+])
+def test_values_with_punctuation_are_redacted_whole(shapes, text, secret):
+    out, rules = shapes.redact_text(text)
+    assert rules
+    for n in range(0, len(secret) - 7, 4):
+        assert secret[n:n + 8] not in out
+
+
+def test_nested_json_keeps_its_escapes_around_the_placeholder(shapes):
+    inner = json.dumps({"PW": FAKE_PW})
+    for text in (json.dumps({"a": inner}), json.dumps({"a": json.dumps({"b": inner})})):
+        out, rules = shapes.redact_text(text)
+        assert rules == ["generic-password-assignment"]
+        assert out == text.replace(FAKE_PW, "[redacted: generic-password-assignment]")
