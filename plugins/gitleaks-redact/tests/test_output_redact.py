@@ -279,3 +279,78 @@ def test_connection_string_rule_is_linear_on_long_tokens(shapes, text):
     start = time.time()
     shapes.redact_text(text)
     assert time.time() - start < 5
+
+
+FAKE_HEX = "3f9a1c7e0b5d2468" + "ace1357bdf024689" + "7d2e9b4c6a1f8035" + "c4e6a8b0d2f13579"
+FAKE_AWS_SECRET = "wJ4lrXUt" + "nFQMI7K8MDZNG4bPxRfiCY2vHq9TzLKE"
+FAKE_BEARER = "Qm9 7x".replace(" ", "") + "T2pLw4Zs8Nc1Vh6Rg3Yk5Du0Fa"
+FAKE_SESSION = "IQoJb3JpZ2lu" + "X2VjE" + "A1b2C3d4E5f6G7h8" * 12
+FAKE_OPS = "ops" + "_eyJ" + "zaWduSW5BZGRyZXNzIjoibXkuMXBhc3N3b3JkLmNvbSIsInVzZXJB"
+
+
+@pytest.mark.parametrize("text, secret", [
+    (f"USER=root\0AWS_SECRET_ACCESS_KEY={FAKE_AWS_SECRET}\0STACK=x\0", FAKE_AWS_SECRET),
+    (f"USER=root\0APP_ENCRYPTION_KEY={FAKE_HEX}\0STACK=x\0", FAKE_HEX),
+    (json.dumps({"data": f"USER=root\0AWS_SECRET_ACCESS_KEY={FAKE_AWS_SECRET}\0STACK=x\0"}), FAKE_AWS_SECRET),
+    (json.dumps({"a": json.dumps({"data": f"A=1\0APP_ENCRYPTION_KEY={FAKE_HEX}\0B=2"})}), FAKE_HEX),
+    (json.dumps({"text": json.dumps({"password": FAKE_PW, "user": "admin"})}), FAKE_PW),
+    (json.dumps({"a": json.dumps({"b": json.dumps({"password": FAKE_PW})})}), FAKE_PW),
+    (f"INFLUXDB_ADMIN_PW={FAKE_PW}\n", FAKE_PW),
+    (f'PW = "{FAKE_PW}"\n', FAKE_PW),
+    (f"db_pass: {FAKE_PW}\n", FAKE_PW),
+    (f"redis-cli -h redis.example.internal -a {FAKE_PW} DBSIZE\n", FAKE_PW),
+    (f"redis-cli --pass '{FAKE_PW}' ping\n", FAKE_PW),
+    (f"AUTH {FAKE_PW}\n", FAKE_PW),
+    (f"AUTH default {FAKE_PW}\n", FAKE_PW),
+    (f"Authorization: Bearer {FAKE_BEARER}\n", FAKE_BEARER),
+    (f'{{"authorization": "Bearer {FAKE_BEARER}"}}', FAKE_BEARER),
+    (f"AWS_SESSION_TOKEN={FAKE_SESSION}\n", FAKE_SESSION),
+    (f'"SessionToken": "{FAKE_SESSION}"', FAKE_SESSION),
+    (f"OP_SERVICE_ACCOUNT_TOKEN={FAKE_OPS}\n", FAKE_OPS),
+])
+def test_agent_run_shapes_are_redacted(shapes, text, secret):
+    out, rules = shapes.redact_text(text)
+    assert rules
+    for n in range(0, len(secret) - 7, 4):
+        assert secret[n:n + 8] not in out
+
+
+@pytest.mark.parametrize("plain", [
+    "def test_drops_unknown_tool_names_from_list(hook):",
+    "tests/test_proxy.py::test_ops_metrics_are_counted_per_client PASSED",
+    "redis-cli -h redis.example.internal -a $REDIS_PASSWORD DBSIZE",
+    'redis-cli -a "${REDIS_PASSWORD}" ping',
+    "AUTH failed: WRONGPASS invalid username-password pair",
+    "AUTH required",
+    "Authorization: Bearer <token>",
+    "Authorization: Bearer $TOKEN",
+    "pass: function_under_test",
+    "PW=changeme",
+    "bypass = compute_value_2()",
+    "3 passed, 2 warnings in 0.52s",
+    "USER=root\0HOME=/root\0PATH=/usr/local/bin:/usr/bin\0",
+    'he said \\"hello there\\" twice',
+])
+def test_ordinary_text_passes(shapes, plain):
+    text, rules = shapes.redact_text(plain)
+    assert text == plain and not rules
+
+
+def test_redaction_keeps_the_text_around_a_nul_separated_value(shapes):
+    text, _ = shapes.redact_text(f"USER=root\0APP_ENCRYPTION_KEY={FAKE_HEX}\0STACK=x\0")
+    assert text == "USER=root\0APP_ENCRYPTION_KEY=[redacted: generic-api-key]\0STACK=x\0"
+
+
+@pytest.mark.parametrize("text", [
+    "\\" * 200_000,
+    "\\\"" * 100_000,
+    "pw=" * 100_000,
+    "redis-cli " * 50_000,
+    "AUTH " * 100_000,
+    "Authorization: Bearer " * 20_000,
+])
+def test_added_rules_are_linear_on_long_input(shapes, text):
+    import time
+    start = time.time()
+    shapes.redact_text(text)
+    assert time.time() - start < 5

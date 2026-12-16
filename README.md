@@ -6,7 +6,7 @@ A Claude Code plugin marketplace. It has one plugin so far.
 
 gitleaks-redact is a PostToolUse hook. It scans the output of the Bash, Read, Grep, WebFetch and MCP tools for secrets, and replaces each one with `[redacted: <rule id>]` before the model sees it. For example, an AWS access key in a `.env` file that Claude reads becomes `[redacted: aws-access-key]`.
 
-It uses the default rules from [gitleaks](https://github.com/gitleaks/gitleaks) v8.30.1, converted to Python, plus a few extra shapes for common services such as GitHub, Slack, AWS, Anthropic, 1Password, JWTs and PEM private keys. It also redacts the password in connection strings such as `postgresql://user:<password>@host` and `redis://:<password>@host`, leaving the scheme, user and host readable. It leaves obvious placeholders alone:
+It uses the default rules from [gitleaks](https://github.com/gitleaks/gitleaks) v8.30.1, converted to Python, plus a few extra shapes for common services such as GitHub, Slack, AWS, Anthropic, 1Password, JWTs and PEM private keys. It also redacts the password in connection strings such as `postgresql://user:<password>@host` and `redis://:<password>@host`, leaving the scheme, user and host readable. It redacts values in a process environment dump (entries separated by NUL), values in JSON nested inside a JSON string, passwords assigned to short names such as `PW` and `DB_PASS`, the password given to `redis-cli -a` or the Redis `AUTH` command, `Authorization` header tokens and AWS session tokens. It leaves obvious placeholders alone:
 
 - a password equal to the user name;
 - the words `password`, `passwd`, `pass`, `pwd`, `secret`, `changeme`, `example` and `redacted`, in any case;

@@ -26,7 +26,7 @@ def hooks_dir():
 # default rules miss or match only next to a keyword. Each entry is
 # (rule id, compiled regex, lowercase keywords that must appear in the text).
 EXTRA_SHAPES = [
-    ("1password-service-account", re.compile(r"ops_[A-Za-z0-9_-]{20,}"), ("ops_",)),
+    ("1password-service-account", re.compile(r"(?<![A-Za-z0-9])ops_eyJ[A-Za-z0-9+/_=-]{40,}"), ("ops_eyj",)),
     ("github-token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}"), ("ghp_", "gho_", "ghu_", "ghs_", "ghr_")),
     ("github-pat", re.compile(r"github_pat_[A-Za-z0-9_]{40,}"), ("github_pat_",)),
     ("anthropic-key", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}"), ("sk-ant-",)),
@@ -36,6 +36,35 @@ EXTRA_SHAPES = [
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"), ("eyj",)),
     ("aws-access-key", re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"), ("akia", "asia")),
     ("slack-token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"), ("xox",)),
+    ("aws-session-token", re.compile(
+        r"(?i)aws_?session_?token[\"']?\s{0,3}[=:]\s{0,3}[\"']?([A-Za-z0-9+/=_-]{100,})"),
+     ("session_token", "sessiontoken")),
+]
+
+# A value that ends at whitespace, a quote, a backtick, ";", "," or a backslash.
+_VALUE = r"""([^\s"'\x60;,\\]{8,150})(?=[\s"'\x60;,\\]|$)"""
+
+# Shapes with no fixed format. Each is (rule id, regex source, keywords,
+# entropy floor). The "generic" id also makes the match need a digit and pass
+# the gitleaks global allowlist, so words and placeholders stay readable.
+GENERIC_SHAPES = [
+    # NAME_PW=..., pwd: ..., PASS = "..."
+    ("generic-password-assignment",
+     r"""(?i)(?:\b|_)(?:pw|pwd|pass|passwd)["']?\s{0,3}[=:]\s{0,3}["']?""" + _VALUE,
+     ("pw", "pass"), 3.0),
+    # redis-cli -a <password>, redis-cli --pass <password>
+    ("generic-redis-cli-password",
+     r"""\bredis-cli\b[^\n|;&]{0,200}?\s(?:-a|--pass)[\s=]{1,3}["']?""" + _VALUE,
+     ("redis-cli",), 3.0),
+    # The Redis command AUTH [user] <password>, alone on a line.
+    ("generic-redis-auth",
+     r"""(?m)^[ \t]*AUTH[ \t]+(?:[\w-]{1,64}[ \t]+)?["']?""" + _VALUE,
+     ("auth ", "auth\t"), 3.0),
+    # Authorization: Bearer <token>, also Basic and Token.
+    ("generic-authorization-header",
+     r"""(?i)\bauthorization["']?\s{0,3}[:=]\s{0,3}["']?(?:bearer|basic|token)[ \t]+"""
+     r"""([A-Za-z0-9._~+/=-]{16,})""",
+     ("authorization",), 3.0),
 ]
 
 
@@ -124,6 +153,7 @@ class Rule:
 
 RULES = ([Rule(*r) for r in _GL.RULES]
          + [Rule(rid, src, kw, extra=True) for rid, src, kw in EXTRA_SHAPES]
+         + [Rule(rid, src, kw, entropy, 1) for rid, src, kw, entropy in GENERIC_SHAPES]
          + [Rule("connection-string-password", CONNECTION_STRING, ("://", ":\\/\\/"), group=2, extra=True,
                  skip=placeholder_password)])
 _GLOBAL_STOPWORDS = _GL.GLOBAL_ALLOWLIST["stopwords"]
@@ -204,10 +234,32 @@ def _finds(rule, text):
         yield span
 
 
+_ESCAPED_NUL = re.compile(r"\\{1,8}u0000")
+_ESCAPED_QUOTE = re.compile(r"\\{1,8}\"")
+
+
+def matching_view(text):
+    """Return a copy of text, of the same length, that the rules can match.
+
+    A process environment dump separates its entries with NUL, and a JSON
+    string nested in another one writes its quotes as \\". The rules expect a
+    line end or a quote after a value, so NUL (raw, or escaped as \\u0000)
+    becomes a line end and an escaped quote becomes a plain one. Offsets in
+    the view are offsets in text.
+    """
+    if "\0" in text:
+        text = text.replace("\0", "\n")
+    if "\\" in text:
+        text = _ESCAPED_NUL.sub(lambda m: "\\n" + " " * (len(m.group()) - 2), text)
+        text = _ESCAPED_QUOTE.sub(lambda m: " " * (len(m.group()) - 1) + '"', text)
+    return text
+
+
 def scan(text):
     """Return non-overlapping (start, end, rule id) spans of secrets in text."""
     if not text:
         return []
+    text = matching_view(text)
     low = text.lower()
     hits = []
     for rule in RULES:
